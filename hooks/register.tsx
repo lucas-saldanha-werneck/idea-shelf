@@ -450,6 +450,143 @@ const removeSent = async ($: EngineInterface, gone: Idea[]): Promise<void> => {
   await placePane($)
 }
 
+// ---- Ideas from outside --------------------------------------------------------
+// Another program (a phone page, a chat bridge, the idea-shelf-add script)
+// parks an idea for a folder by dropping one JSON file in the inbox folder:
+// `{ "folder": "<absolute path>", "text": "...", "source": "<who>" }`, written
+// under a temporary name and renamed to `<ms>-<random>.json`, so a file is
+// never seen half written and none is ever written over. The inbox is
+// $IDEA_SHELF_INBOX, or ~/.local/share/idea-shelf/inbox. A session of that
+// folder claims the file by renaming it to a name of its own (a failed rename:
+// another session took it), adds the idea with an " [ext]" tag, and removes
+// the file. The store is never written by anyone but this mod.
+
+const EXT = ' [ext]'
+const INBOX_EVERY_MS = 10_000
+// Every third look also re-reads the saved shelf, so the other open sessions
+// of the folder show an idea that one of them took in.
+const RELOAD_EVERY = 3
+// A claimed file still there after this long: its session stopped halfway.
+// It goes back to the inbox (a second copy of an idea beats a lost one).
+const STALE_CLAIM_MS = 10 * 60_000
+const MAX_INBOX_FILE = 64 * 1024
+
+let cwd = ''
+// Where each folder named in the inbox really is (links followed), looked up
+// once: a writer may spell the folder another way than this session's cwd.
+const realOf = new Map<string, string | undefined>()
+let inboxTimer: { cancel: () => void } | undefined
+let importing = false
+let inboxTicks = 0
+
+async function inboxDir($: EngineInterface): Promise<string | undefined> {
+  const own = (await $.env.get('IDEA_SHELF_INBOX').catch(() => undefined))?.trim()
+  if (own) return own.replace(/\/+$/, '')
+  const home = (await $.env.get('HOME').catch(() => undefined))?.trim()
+  return home ? `${home.replace(/\/+$/, '')}/.local/share/idea-shelf/inbox` : undefined
+}
+
+/** An outside idea as it goes on the shelf: one line, tagged [ext]. */
+function extText(raw: string): string {
+  const text = clean(raw)
+  if (text === '' || /\[ext\]$/.test(text)) return text
+  return `${text.slice(0, 1000 - EXT.length).trimEnd()}${EXT}`
+}
+
+async function realPath($: EngineInterface, path: string): Promise<string | undefined> {
+  if (!realOf.has(path)) {
+    if (realOf.size > 200) realOf.clear()
+    realOf.set(path, (await $.fs.stat(path, { resolve: true }).catch(() => undefined))?.realPath)
+  }
+  return realOf.get(path)
+}
+
+/** True when `folder` is this session's folder, as spelled or where it leads. */
+async function isMyFolder($: EngineInterface, folder: unknown): Promise<boolean> {
+  if (typeof folder !== 'string' || folder === '') return false
+  if (folder === cwd) return true
+  const [mine, theirs] = [await realPath($, cwd), await realPath($, folder)]
+  return mine !== undefined && mine === theirs
+}
+
+/** Takes in this folder's ideas waiting in the inbox. True when one was added. */
+async function importInbox($: EngineInterface): Promise<boolean> {
+  if (importing || cwd === '') return false
+  importing = true
+  let added = false
+  try {
+    const dir = await inboxDir($)
+    if (dir === undefined) return false
+    const entries = await $.fs.list(dir).catch(() => [])
+    if (entries.length === 0) return false
+    const sid = (await sessionId($)).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) || 'session'
+    let now = Date.now()
+    try {
+      now = await $.clock.now()
+    } catch {
+      // The process clock will do.
+    }
+    for (const entry of [...entries].sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.kind !== 'file') continue
+      const path = `${dir}/${entry.name}`
+      const stale = /^(.+\.json)\.taken-[A-Za-z0-9_-]+$/.exec(entry.name)
+      if (stale) {
+        if (entry.mtimeMs > 0 && now - entry.mtimeMs > STALE_CLAIM_MS) await $.fs.rename(path, `${dir}/${stale[1]}`).catch(() => undefined)
+        continue
+      }
+      if (!entry.name.endsWith('.json') || entry.size > MAX_INBOX_FILE) continue
+      let one: { folder?: unknown; text?: unknown }
+      try {
+        one = JSON.parse(await $.fs.read(path)) as { folder?: unknown; text?: unknown }
+      } catch {
+        continue
+      }
+      if (one === null || typeof one !== 'object' || typeof one.text !== 'string' || !(await isMyFolder($, one.folder))) continue
+      const taken = `${path}.taken-${sid}`
+      try {
+        await $.fs.rename(path, taken)
+      } catch {
+        continue
+      }
+      const text = extText(one.text)
+      if (text !== '') {
+        try {
+          await change($, (items, n) => ({ items: [...items, { id: n, text }], nextId: n + 1 }))
+          added = true
+        } catch {
+          await $.fs.rename(taken, path).catch(() => undefined)
+          continue
+        }
+      }
+      await $.fs.remove(taken).catch(() => undefined)
+    }
+  } catch {
+    // The inbox is a courtesy: a look that fails is tried again at the next tick.
+  } finally {
+    importing = false
+  }
+  if (added) await placePane($)
+  return added
+}
+
+async function inboxTick($: EngineInterface): Promise<void> {
+  if (await importInbox($)) return
+  if (++inboxTicks % RELOAD_EVERY !== 0) return
+  const before = (await read($, ideas).catch(() => [])).length
+  await change($, (items, n) => ({ items, nextId: n }), false).catch(() => undefined)
+  if ((await read($, ideas).catch(() => [])).length !== before) await placePane($)
+}
+
+function watchInbox($: EngineInterface): void {
+  inboxTimer?.cancel()
+  try {
+    inboxTimer = $.clock.every(INBOX_EVERY_MS, () => void inboxTick($).catch(() => undefined))
+  } catch {
+    // No clock: the start's one look is all.
+    inboxTimer = undefined
+  }
+}
+
 // ---- Send --------------------------------------------------------------------
 // Send does not empty the shelf first. The ideas stay, marked "sent, waiting
 // for Claude", until the message enters the chat: the submit resolves (the
@@ -654,8 +791,13 @@ const drawInStack: StackHook = async ($, e, next) => {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     setFolder(e.cwd)
+    cwd = e.cwd
+    realOf.clear()
     await ensureLoaded($, true)
     await registerCommand($)
+    // Ideas other programs left for this folder, now and every 10 s.
+    await importInbox($).catch(() => false)
+    watchInbox($)
     // Plugin load order is unknown: the host may set its flag after this
     // start. Look again a moment later, and at 1 s, 5 s, 15 s and 60 s.
     try {
