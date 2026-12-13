@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Leave an idea on the idea shelf of a folder, from outside Claude Code.
+
+Usage: idea-shelf-add <folder> <text...>   (text "-" reads it from stdin)
+
+Writes one JSON file, {"folder", "text", "source"}, in the inbox folder
+($IDEA_SHELF_INBOX, or ~/.local/share/idea-shelf/inbox): first under a
+temporary name, then renamed, so a session never reads it half written and
+no other idea is ever written over. The next session open in that folder
+(within about 10 s) puts it on its shelf with an " [ext]" tag.
+No dependencies beyond Python 3.
+"""
+import json
+import os
+import secrets
+import sys
+import time
+
+MAX_TEXT = 1000
+
+
+def inbox_dir() -> str:
+    own = os.environ.get("IDEA_SHELF_INBOX", "").strip()
+    if own:
+        return os.path.expanduser(own)
+    return os.path.join(os.path.expanduser("~"), ".local", "share", "idea-shelf", "inbox")
+
+
+def add(folder: str, text: str, source: str = "idea-shelf-add", inbox: str | None = None) -> str:
+    """Writes the idea file and returns its path. Raises ValueError on bad input."""
+    folder = os.path.abspath(os.path.expanduser(folder)) if folder else ""
+    if not folder or not os.path.isdir(folder):
+        raise ValueError(f"not a folder: {folder or '(empty)'}")
+    text = " ".join(text.split())
+    if not text:
+        raise ValueError("empty idea")
+    if len(text) > MAX_TEXT:
+        raise ValueError(f"idea longer than {MAX_TEXT} characters")
+    inbox = inbox or inbox_dir()
+    os.makedirs(inbox, mode=0o700, exist_ok=True)
+    name = f"{int(time.time() * 1000)}-{secrets.token_hex(4)}"
+    tmp = os.path.join(inbox, f".{name}.tmp")
+    final = os.path.join(inbox, f"{name}.json")
+    data = json.dumps({"folder": folder, "text": text, "source": source}, ensure_ascii=False)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    if os.path.exists(final):  # never write over another idea
+        os.unlink(tmp)
+        raise ValueError("name taken, try again")
+    os.rename(tmp, final)
+    return final
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 3 or argv[1] in ("-h", "--help"):
+        print(__doc__.strip(), file=sys.stderr)
+        return 0 if len(argv) > 1 and argv[1] in ("-h", "--help") else 2
+    text = sys.stdin.read() if argv[2:] == ["-"] else " ".join(argv[2:])
+    try:
+        path = add(argv[1], text, os.environ.get("IDEA_SHELF_SOURCE", "idea-shelf-add"))
+    except (ValueError, OSError) as err:
+        print(f"idea-shelf-add: {err}", file=sys.stderr)
+        return 1
+    print(path)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

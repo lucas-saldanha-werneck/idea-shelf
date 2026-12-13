@@ -1041,3 +1041,73 @@ test('from Remote Control, parking an idea does not ask for the Stack pane', asy
   expect(w.stackRuns).toBe(0)
   expect(texts(w)).toContain('parked from the phone')
 })
+
+// ---- Ideas from outside (the inbox folder) ------------------------------------
+
+/** An inbox folder in memory beneath $.fs: path -> text. */
+function inboxFs(on: On, files: Map<string, string>, refuseRename: Set<string> = new Set()): void {
+  on('fs.list', (_$, e) => {
+    const dir = (e as unknown as { path: string }).path.replace(/\/+$/, '')
+    const value = [...files.keys()]
+      .filter(p => p.startsWith(`${dir}/`) && !p.slice(dir.length + 1).includes('/'))
+      .map(p => ({ name: p.slice(dir.length + 1), kind: 'file', size: files.get(p)!.length, mtimeMs: 1_000_000, isLink: false }))
+    return { value } as never
+  })
+  on('fs.read', (_$, e) => {
+    const text = files.get((e as unknown as { path: string }).path)
+    if (text === undefined) throw new Error('read failed: ENOENT')
+    return { value: text } as never
+  })
+  on('fs.rename', (_$, e) => {
+    const { from, to } = e as unknown as { from: string; to: string }
+    const text = files.get(from)
+    if (text === undefined || refuseRename.has(from)) throw new Error('rename failed: ENOENT')
+    files.delete(from)
+    files.set(to, text)
+    return { value: undefined } as never
+  })
+  on('fs.remove', (_$, e) => {
+    const path = (e as unknown as { path: string }).path
+    if (!files.delete(path)) throw new Error('remove failed: ENOENT')
+    return { value: undefined } as never
+  })
+}
+
+test('ideas left in the inbox for this folder come in tagged [ext]; other folders\' and half-written files stay', async ($, on) => {
+  const files = new Map<string, string>([
+    ['/inbox/1-a.json', JSON.stringify({ folder: '/tmp', text: 'call the  supplier\nfrom the phone', source: 'test' })],
+    ['/inbox/2-b.json', JSON.stringify({ folder: '/elsewhere', text: 'not for this folder', source: 'test' })],
+    ['/inbox/3-c.tmp', JSON.stringify({ folder: '/tmp', text: 'half written' })],
+    ['/inbox/4-d.json', '{ not json'],
+  ])
+  mock.env(on, { IDEA_SHELF_INBOX: '/inbox' })
+  inboxFs(on, files)
+  on('prompt.submit', async (_$, e) => ({ text: e.text }))
+  const w = await start($, on)
+  await settle()
+  expect(texts(w)).toEqual(['call the supplier from the phone [ext]'])
+  expect([...files.keys()].sort()).toEqual(['/inbox/2-b.json', '/inbox/3-c.tmp', '/inbox/4-d.json'])
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ plugin: 'idea-shelf', surface, ...PANE })
+    expect(await ui.find({ type: 'Text', text: /from the phone \[ext\]/ })).toBeDefined()
+    await ui.unmount()
+  }
+  // One that arrives later comes in at the next look (every 10 s); a text that
+  // already ends with [ext] is not tagged twice.
+  files.set('/inbox/5-e.json', JSON.stringify({ folder: '/tmp', text: 'reply to the client [ext]', source: 'test' }))
+  await w.clock.advance(10_000)
+  await settle()
+  expect(texts(w)).toEqual(['call the supplier from the phone [ext]', 'reply to the client [ext]'])
+  expect(files.has('/inbox/5-e.json')).toBe(false)
+  expect([...files.keys()].some(p => p.includes('.taken-'))).toBe(false)
+})
+
+test('an inbox idea another session claimed first is not added here', async ($, on) => {
+  const files = new Map<string, string>([['/inbox/1-a.json', JSON.stringify({ folder: '/tmp', text: 'taken elsewhere' })]])
+  mock.env(on, { IDEA_SHELF_INBOX: '/inbox' })
+  inboxFs(on, files, new Set(['/inbox/1-a.json']))
+  const w = await start($, on)
+  await settle()
+  expect(texts(w)).toEqual([])
+  expect(files.has('/inbox/1-a.json')).toBe(true)
+})

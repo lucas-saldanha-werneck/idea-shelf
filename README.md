@@ -106,7 +106,7 @@ entering the chat, takes an idea off.
   ones it removed. Claude Code writes each store key under a lock on the store file, re-reading the
   file first, and ids are unique across sessions, so two sessions saving at the same moment keep both
   changes: one session never erases the other's ideas. The other session's ideas show up the next
-  time this one changes something. Two sessions editing the same idea at once keep the last edit.
+  time this one changes something, and at the latest about 30 s later. Two sessions editing the same idea at once keep the last edit.
 - Up to 0.3.6 the whole shelf was one key, `ideas:<folder>`. The first look at that folder moves it to
   a key per idea, then removes the old key.
 - An empty shelf removes its key, so folders you no longer use leave nothing behind. If the store is
@@ -119,6 +119,35 @@ entering the chat, takes an idea off.
   the saved shelf: new ideas get new numbers, and edits and deletes apply to ideas still as this
   session last saw them.
 
+### Ideas from outside
+
+Another program can leave an idea on a folder's shelf: a page on your phone, a chat bridge, a script.
+It never writes the mod's store. It drops one JSON file in the **inbox folder**,
+`$IDEA_SHELF_INBOX`, or `~/.local/share/idea-shelf/inbox` when that is not set:
+
+```json
+{ "folder": "/absolute/path/of/the/project", "text": "the idea", "source": "who sent it" }
+```
+
+- Write it under a temporary name (anything not ending in `.json`), then rename it to
+  `<milliseconds>-<random>.json`. The rename is one step, so a session never reads half a file, and a
+  new name each time means no idea is ever written over.
+- A session open in that folder looks at the inbox when it starts and every 10 s. It claims the file
+  by renaming it to a name of its own (if the rename fails, another session took it), adds the idea
+  with ` [ext]` at the end (not twice), and removes the file. `folder` must be the session's working
+  folder, spelled the same or leading to the same place through links. Files for other folders stay
+  until a session of theirs opens.
+- The text becomes one line of at most 1000 characters, like any idea.
+- A claimed file left behind for 10 minutes (its session stopped halfway) goes back to the inbox, so
+  in that rare case an idea can show up twice rather than be lost.
+
+`bin/idea-shelf-add <folder> <text...>` (Python 3, no dependencies) writes such a file:
+
+```sh
+idea-shelf-add ~/code/my-app "try the cache before the database"
+echo "a longer idea" | idea-shelf-add ~/code/my-app -
+```
+
 Commands:
 
 | Command | What it does |
@@ -127,7 +156,7 @@ Commands:
 | `/ideas <text>` | Parks one idea (inside side-stack it also runs `/stack`, so you see it). |
 | `/ideas send` | Sends the ideas that are not already waiting and says how many ("Sending 2 ideas to Claude."), or says "No ideas to send." It does not wait for the message to enter. |
 
-There are no settings and nothing else to install.
+There are no settings and nothing else to install. The only option is `IDEA_SHELF_INBOX` (above).
 
 ## Examples
 

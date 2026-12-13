@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.5.0 (2026-12-12)
+- Ideas from outside: another program leaves an idea for a folder as one JSON file in an inbox folder (`$IDEA_SHELF_INBOX`, or `~/.local/share/idea-shelf/inbox`). A session of that folder takes it in at start and every 10 s, tagged ` [ext]`, claiming the file by rename so only one session adds it. Never writes over a file or the store from outside.
+- `bin/idea-shelf-add <folder> <text...>` writes such a file (Python 3, no dependencies).
+- Open sessions of the same folder re-read the saved shelf every 30 s, so an idea one of them took in shows in the others.
+
 ## 0.4.1 (2026-11-22)
 - Fix: when side-stack loads late, the own pane no longer stays open as a separate tab. The host is looked for again at 5 s, 15 s and 60 s (stack-guest.tsx, byte-identical copy of side-stack 0.5.2); if the own pane renders while stacked it now closes itself.
 
