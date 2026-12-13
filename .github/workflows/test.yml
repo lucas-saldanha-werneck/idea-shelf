@@ -20,6 +20,9 @@ jobs:
       # after `claude plugin test .` passes on the new version.
       - run: npm i -g @anthropic-ai/claude-code@2.1.346
       - run: claude plugin validate . && claude plugin test .
+      - name: idea-shelf-ideas command tests
+        if: runner.os != 'Windows'
+        run: python3 tests/test_ideas_cli.py
       - name: hooks/stack-guest.tsx matches side-stack's copy
         if: runner.os == 'Linux'
         run: curl -fsSL https://raw.githubusercontent.com/lucas-saldanha-werneck/side-stack/main/hooks/stack-guest.tsx | cmp - hooks/stack-guest.tsx

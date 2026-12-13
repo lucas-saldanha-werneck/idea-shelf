@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.6.0 (2026-12-13)
+- Send from outside: another program can ask the session of a folder to send one idea to Claude, with an optional note. It drops an inbox file with `"send": { "id", "idea", "note" }` and no `text` (0.5.0 sessions skip it). A session open in the folder sends it within about 10 s the same way as its Send button, with a line under the list saying it came from outside and asking Claude to implement it, plus the note; with none open, the next session that opens does. An idea no longer on the shelf is not sent.
+- `bin/idea-shelf-ideas list <folder> [--json]` shows a folder's ideas, numbered, read from the mod's store file and the inbox (read only); `bin/idea-shelf-ideas send <folder> <n> [--note text] [--expect-id id]` queues one of them for its session to send.
+- CI also runs the command's tests (`tests/test_ideas_cli.py`) on Linux and macOS.
+
 ## 0.5.0 (2026-12-12)
 - Ideas from outside: another program leaves an idea for a folder as one JSON file in an inbox folder (`$IDEA_SHELF_INBOX`, or `~/.local/share/idea-shelf/inbox`). A session of that folder takes it in at start and every 10 s, tagged ` [ext]`, claiming the file by rename so only one session adds it. Never writes over a file or the store from outside.
 - `bin/idea-shelf-add <folder> <text...>` writes such a file (Python 3, no dependencies).

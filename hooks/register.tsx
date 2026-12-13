@@ -514,6 +514,7 @@ async function importInbox($: EngineInterface): Promise<boolean> {
   if (importing || cwd === '') return false
   importing = true
   let added = false
+  const requests: SendRequest[] = []
   try {
     const dir = await inboxDir($)
     if (dir === undefined) return false
@@ -535,20 +536,29 @@ async function importInbox($: EngineInterface): Promise<boolean> {
         continue
       }
       if (!entry.name.endsWith('.json') || entry.size > MAX_INBOX_FILE) continue
-      let one: { folder?: unknown; text?: unknown }
+      let one: { folder?: unknown; text?: unknown; send?: unknown }
       try {
-        one = JSON.parse(await $.fs.read(path)) as { folder?: unknown; text?: unknown }
+        one = JSON.parse(await $.fs.read(path)) as { folder?: unknown; text?: unknown; send?: unknown }
       } catch {
         continue
       }
-      if (one === null || typeof one !== 'object' || typeof one.text !== 'string' || !(await isMyFolder($, one.folder))) continue
+      if (one === null || typeof one !== 'object') continue
+      const request = sendRequestOf(one.send)
+      if ((typeof one.text !== 'string' && request === undefined) || !(await isMyFolder($, one.folder))) continue
       const taken = `${path}.taken-${sid}`
       try {
         await $.fs.rename(path, taken)
       } catch {
         continue
       }
-      const text = extText(one.text)
+      if (request !== undefined) {
+        // Sent after the ideas taken in this look, so an idea and a Send for
+        // it left together find the idea on the shelf.
+        requests.push(request)
+        await $.fs.remove(taken).catch(() => undefined)
+        continue
+      }
+      const text = extText(String(one.text))
       if (text !== '') {
         try {
           await change($, (items, n) => ({ items: [...items, { id: n, text }], nextId: n + 1 }))
@@ -566,7 +576,61 @@ async function importInbox($: EngineInterface): Promise<boolean> {
     importing = false
   }
   if (added) await placePane($)
+  // Not awaited: a prompt from a mod waits until Claude's turn ends.
+  for (const request of requests) void sendFromOutside($, request).catch(() => undefined)
   return added
+}
+
+// ---- Send from outside ---------------------------------------------------------
+// Another program can also ask the session of a folder to send one idea to
+// Claude, with an optional note: an inbox file without `text` and with
+// `"send": { "id": <idea id>, "idea": "<its text>", "note": "..." }`. 0.5.0
+// sessions skip such a file (no `text`), so it waits for a session that knows
+// it; with no session open in the folder, the next one that opens sends it.
+// The idea goes the same way as its own Send button, with a line under the list
+// saying it came from outside, plus the note. An idea no longer on the shelf
+// (deleted, or already sent) is not sent; a request without an id sends the
+// shelf idea with that text, or the text alone when the shelf has none.
+
+type SendRequest = { id?: number; idea: string; note: string }
+const OUTSIDE = 'Sent to this session from outside it: please implement this idea now.'
+const MAX_NOTE = 2000
+
+function sendRequestOf(raw: unknown): SendRequest | undefined {
+  if (raw === null || typeof raw !== 'object') return undefined
+  const value = raw as { id?: unknown; idea?: unknown; note?: unknown }
+  const id = typeof value.id === 'number' && Number.isSafeInteger(value.id) && value.id > 0 ? value.id : undefined
+  const idea = typeof value.idea === 'string' ? clean(value.idea) : ''
+  if (id === undefined && idea === '') return undefined
+  const note = typeof value.note === 'string' ? value.note.replace(/\s+/g, ' ').trim().slice(0, MAX_NOTE) : ''
+  return { id, idea, note }
+}
+
+const outsideNote = (note: string): string => (note === '' ? OUTSIDE : `${OUTSIDE}\nMy note: ${note}`)
+
+async function sendFromOutside($: EngineInterface, request: SendRequest): Promise<void> {
+  await ensureLoaded($)
+  // The saved shelf as it stands now (another session may have sent it).
+  await change($, (items, n) => ({ items, nextId: n }), false).catch(() => undefined)
+  const shelf = await read($, ideas)
+  const target =
+    request.id !== undefined
+      ? shelf.find(i => i.id === request.id)
+      : shelf.find(i => i.sent === undefined && (i.text === request.idea || i.text === extText(request.idea)))
+  if (target !== undefined) {
+    // Already waiting: the message on its way carries it.
+    if (target.sent === undefined) await sendAll($, target.id, outsideNote(request.note))
+    return
+  }
+  if (request.id !== undefined || request.idea === '') {
+    try {
+      $.ui.toast('An idea sent from outside is no longer on the shelf. Nothing was sent.')
+    } catch {
+      // Nowhere to say it.
+    }
+    return
+  }
+  await $.prompt.submit({ text: `${HEADER}\n1. ${request.idea}\n\n${outsideNote(request.note)}` })
 }
 
 async function inboxTick($: EngineInterface): Promise<void> {
@@ -608,7 +672,8 @@ const unsentIdeas = async ($: EngineInterface): Promise<ShelfIdea[]> =>
   (await read($, ideas)).filter(i => i.sent === undefined)
 
 // `only`: the one idea a row's Send sends; absent, every idea not sent yet.
-const sendAll = async ($: EngineInterface, only?: number): Promise<void> => {
+// `note`: text set under the list (a Send from outside the session, below).
+const sendAll = async ($: EngineInterface, only?: number, note?: string): Promise<void> => {
   await ensureLoaded($)
   // The saved shelf as it stands now: ideas another session already sent (and
   // that left the store) must not go again.
@@ -623,7 +688,7 @@ const sendAll = async ($: EngineInterface, only?: number): Promise<void> => {
   if (list.length === 0) return
   const ids = list.map(i => i.id)
   const lines = list.map((i, n) => `${n + 1}. ${i.text}`)
-  const message = [HEADER, ...lines].join('\n')
+  const message = [HEADER, ...lines].join('\n') + (note ? `\n\n${note}` : '')
   sends.set(no, { ids, items: list, message, lines })
   let delivered = false
   try {

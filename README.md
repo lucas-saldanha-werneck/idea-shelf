@@ -148,6 +148,31 @@ idea-shelf-add ~/code/my-app "try the cache before the database"
 echo "a longer idea" | idea-shelf-add ~/code/my-app -
 ```
 
+### See and send the ideas from outside
+
+`bin/idea-shelf-ideas` (Python 3, no dependencies) lets another program show a folder's ideas and ask that
+folder's session to send one of them to Claude:
+
+```sh
+idea-shelf-ideas list ~/code/my-app            # 1. add dark mode  2. try the cache [ext] ...
+idea-shelf-ideas list ~/code/my-app --json     # with each idea's id
+idea-shelf-ideas send ~/code/my-app 2 --note "start with the tests"
+```
+
+- `list` reads the mod's saved store file (the newest `idea-shelf_*.json` in `$IDEA_SHELF_STORE_DIR`, or
+  `$CLAUDE_CONFIG_DIR/plugins/store`, or `~/.claude/plugins/store`) and the inbox, and never writes them. Ideas are
+  numbered in shelf order; ideas still waiting in the inbox come last, and sends still waiting are listed apart.
+  The waiting mark of a Send in progress is not saved, so it does not show.
+- `send` drops one request file in the inbox:
+  `{ "folder": "...", "send": { "id": <idea id>, "idea": "<its text>", "note": "..." }, "source": "..." }`.
+  There is no `text`, so a 0.5.0 session leaves it alone. A session open in that folder (0.6.0 or later) claims it
+  the same way as an idea, within about 10 s, and sends that idea as its Send button does. Under the list the message
+  says the idea was sent from outside the session and asks Claude to implement it, followed by `My note: <note>` when
+  there is one. With no session open in the folder, the request waits and the next session that opens sends it.
+- An idea that is no longer on the shelf (deleted, or already sent) is not sent, and the session shows a toast. A
+  request without an id (for an idea still waiting in the inbox) sends the shelf idea with that text, or the text alone.
+- `--expect-id <id>` makes `send` refuse when idea `<n>` is no longer the idea with that id (the list changed).
+
 Commands:
 
 | Command | What it does |
@@ -156,7 +181,7 @@ Commands:
 | `/ideas <text>` | Parks one idea (inside side-stack it also runs `/stack`, so you see it). |
 | `/ideas send` | Sends the ideas that are not already waiting and says how many ("Sending 2 ideas to Claude."), or says "No ideas to send." It does not wait for the message to enter. |
 
-There are no settings and nothing else to install. The only option is `IDEA_SHELF_INBOX` (above).
+There are no settings and nothing else to install. The only options are `IDEA_SHELF_INBOX` and, for `idea-shelf-ideas`, `IDEA_SHELF_STORE_DIR` (above).
 
 ## Examples
 
