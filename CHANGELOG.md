@@ -5,6 +5,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 ## 0.5.0 (2026-12-12)
 - Ideas from outside: another program leaves an idea for a folder as one JSON file in an inbox folder (`$IDEA_SHELF_INBOX`, or `~/.local/share/idea-shelf/inbox`). A session of that folder takes it in at start and every 10 s, tagged ` [ext]`, claiming the file by rename so only one session adds it. Never writes over a file or the store from outside.
 - `bin/idea-shelf-add <folder> <text...>` writes such a file (Python 3, no dependencies).
+- CI runs on Claude Code 2.1.346 (the `$.fs.rename` the inbox uses is not in 2.1.322; there the inbox is skipped and the rest works).
 - Open sessions of the same folder re-read the saved shelf every 30 s, so an idea one of them took in shows in the others.
 
 ## 0.4.1 (2026-11-22)
