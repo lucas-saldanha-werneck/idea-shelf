@@ -21,6 +21,8 @@ $CLAUDE_CONFIG_DIR/plugins/store, or in ~/.claude/plugins/store. The inbox is
 $IDEA_SHELF_INBOX, or ~/.local/share/idea-shelf/inbox.
 No dependencies beyond Python 3.
 """
+from __future__ import annotations
+
 import glob
 import json
 import os
