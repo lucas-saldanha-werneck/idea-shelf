@@ -530,8 +530,10 @@ async function importInbox($: EngineInterface): Promise<boolean> {
     for (const entry of [...entries].sort((a, b) => a.name.localeCompare(b.name))) {
       if (entry.kind !== 'file') continue
       const path = `${dir}/${entry.name}`
-      const stale = /^(.+\.json)\.taken-[A-Za-z0-9_-]+$/.exec(entry.name)
+      const stale = /^(.+\.json)\.taken-([A-Za-z0-9_-]+)$/.exec(entry.name)
       if (stale) {
+        // This session's own claim: a send still on its way (it removes the file once settled).
+        if (stale[2] === sid) continue
         if (entry.mtimeMs > 0 && now - entry.mtimeMs > STALE_CLAIM_MS) await $.fs.rename(path, `${dir}/${stale[1]}`).catch(() => undefined)
         continue
       }
@@ -553,9 +555,12 @@ async function importInbox($: EngineInterface): Promise<boolean> {
       }
       if (request !== undefined) {
         // Sent after the ideas taken in this look, so an idea and a Send for
-        // it left together find the idea on the shelf.
-        requests.push(request)
-        await $.fs.remove(taken).catch(() => undefined)
+        // it left together find the idea on the shelf. The claimed file stays
+        // until the send settles: if this session stops first (a long turn,
+        // then closed), another session puts it back after 10 minutes. Written
+        // again so that clock starts now, not when the request was left.
+        await $.fs.write(taken, JSON.stringify(one)).catch(() => undefined)
+        requests.push({ ...request, taken })
         continue
       }
       const text = extText(String(one.text))
@@ -577,7 +582,11 @@ async function importInbox($: EngineInterface): Promise<boolean> {
   }
   if (added) await placePane($)
   // Not awaited: a prompt from a mod waits until Claude's turn ends.
-  for (const request of requests) void sendFromOutside($, request).catch(() => undefined)
+  for (const request of requests) {
+    void sendFromOutside($, request)
+      .catch(() => undefined)
+      .then(() => (request.taken ? $.fs.remove(request.taken).catch(() => undefined) : undefined))
+  }
   return added
 }
 
@@ -592,7 +601,7 @@ async function importInbox($: EngineInterface): Promise<boolean> {
 // (deleted, or already sent) is not sent; a request without an id sends the
 // shelf idea with that text, or the text alone when the shelf has none.
 
-type SendRequest = { id?: number; idea: string; note: string }
+type SendRequest = { id?: number; idea: string; note: string; taken?: string }
 const OUTSIDE = 'Sent to this session from outside it: please implement this idea now.'
 const MAX_NOTE = 2000
 

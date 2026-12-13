@@ -1065,6 +1065,11 @@ function inboxFs(on: On, files: Map<string, string>, refuseRename: Set<string> =
     files.set(base(to), text)
     return { value: undefined } as never
   })
+  on('fs.write', (_$, e) => {
+    const { path, text } = e as unknown as { path: string; text: string }
+    files.set(base(path), text)
+    return { value: undefined } as never
+  })
   on('fs.remove', (_$, e) => {
     if (!files.delete(base((e as unknown as { path: string }).path))) throw new Error('remove failed: ENOENT')
     return { value: undefined } as never
@@ -1173,4 +1178,33 @@ test('a send request whose text is not on the shelf sends the text alone', async
   await start($, on)
   await settle()
   expect(sent).toEqual([`Ideas I parked on my idea shelf while we worked:\n1. check the logs\n\n${OUTSIDE}\nMy note: today`])
+})
+
+test('a send request stays claimed (not lost, not taken back by this session) until its message enters', async ($, on) => {
+  const files = new Map<string, string>([['1-a.json', JSON.stringify({ folder: '/tmp', send: { idea: 'check the logs' } })]])
+  mock.env(on, { IDEA_SHELF_INBOX: '/inbox' })
+  inboxFs(on, files)
+  let deliver: () => void = () => undefined
+  const sent: string[] = []
+  on('prompt.submit', async (_$, e) => {
+    sent.push(e.text)
+    await new Promise<void>(resolve => {
+      deliver = resolve
+    })
+    return { text: e.text }
+  })
+  const w = await start($, on)
+  await settle()
+  expect(sent.length).toBe(1)
+  const claimed = [...files.keys()]
+  expect(claimed.length).toBe(1)
+  expect(claimed[0]).toMatch(/^1-a\.json\.taken-/)
+  // Long past the 10 minutes: this session does not take its own claim back.
+  await w.clock.advance(11 * 60_000)
+  await settle()
+  expect([...files.keys()]).toEqual(claimed)
+  expect(sent.length).toBe(1)
+  deliver()
+  await settle()
+  expect(files.size).toBe(0)
 })

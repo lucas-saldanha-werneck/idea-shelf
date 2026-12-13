@@ -48,6 +48,9 @@ class IdeasCli(unittest.TestCase):
         long_folder = "/" + "a" * 300
         self.assertTrue(cli.folder_part(long_folder).startswith("#"))
         self.assertEqual(cli.folder_part("/short"), "/short")
+        # Lengths count UTF-16 units, as in JavaScript: each emoji is 2 units (146 characters, 266 units).
+        emoji = "/p/" + "😀" * 120
+        self.assertTrue(cli.folder_part(emoji).startswith("#"))
 
     def test_list_in_shelf_order_with_inbox_ideas_after(self):
         cli.write_inbox({"folder": self.folder, "text": "from the phone", "source": "t"})

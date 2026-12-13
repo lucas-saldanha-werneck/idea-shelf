@@ -74,7 +74,9 @@ def hashed(text: str) -> str:
 
 
 def folder_part(folder: str) -> str:
-    return folder if len(f"shelf:{MAX_SAFE_INTEGER}:{folder}") <= MAX_KEY else hashed(folder)
+    # Measured in UTF-16 units, as JavaScript's length counts them.
+    units = len(f"shelf:{MAX_SAFE_INTEGER}:{folder}".encode("utf-16-le")) // 2
+    return folder if units <= MAX_KEY else hashed(folder)
 
 
 def shelf(folder: str, store: dict) -> list[dict]:
