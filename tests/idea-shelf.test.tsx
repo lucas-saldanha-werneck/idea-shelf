@@ -1065,6 +1065,11 @@ function inboxFs(on: On, files: Map<string, string>, refuseRename: Set<string> =
     files.set(base(to), text)
     return { value: undefined } as never
   })
+  on('fs.write', (_$, e) => {
+    const { path, text } = e as unknown as { path: string; text: string }
+    files.set(base(path), text)
+    return { value: undefined } as never
+  })
   on('fs.remove', (_$, e) => {
     if (!files.delete(base((e as unknown as { path: string }).path))) throw new Error('remove failed: ENOENT')
     return { value: undefined } as never
@@ -1108,4 +1113,98 @@ test('an inbox idea another session claimed first is not added here', async ($, 
   await settle()
   expect(texts(w)).toEqual([])
   expect(files.has('1-a.json')).toBe(true)
+})
+
+// ---- Send from outside (a request in the inbox folder) -------------------------
+
+const OUTSIDE = 'Sent to this session from outside it: please implement this idea now.'
+
+test('a send request from outside sends that idea with the note; the idea leaves when it enters', async ($, on) => {
+  const files = new Map<string, string>()
+  mock.env(on, { IDEA_SHELF_INBOX: '/inbox' })
+  inboxFs(on, files)
+  const sent: string[] = []
+  on('prompt.submit', async (_$, e) => {
+    sent.push(e.text)
+    return { text: e.text }
+  })
+  const w = await start($, on)
+  await $.command.run(ideasCommand('add dark mode'))
+  await $.command.run(ideasCommand('rename the config file'))
+  await settle()
+  const [first, second] = stored(w.kept)
+  files.set('1-a.json', JSON.stringify({ folder: '/tmp', send: { id: second.id, idea: second.text, note: 'start with the  tests\nfirst' }, source: 'test' }))
+  // A request for another folder stays.
+  files.set('2-b.json', JSON.stringify({ folder: '/elsewhere', send: { id: second.id, idea: 'x' }, source: 'test' }))
+  await w.clock.advance(10_000)
+  await settle()
+  expect(sent).toEqual([`Ideas I parked on my idea shelf while we worked:\n1. rename the config file\n\n${OUTSIDE}\nMy note: start with the tests first`])
+  expect(texts(w)).toEqual([first.text])
+  expect([...files.keys()]).toEqual(['2-b.json'])
+})
+
+test('a send request without a note, for an idea that came in the same look, sends it; one for a gone idea sends nothing', async ($, on) => {
+  const files = new Map<string, string>([
+    ['1-a.json', JSON.stringify({ folder: '/tmp', text: 'call the supplier', source: 'test' })],
+    ['2-b.json', JSON.stringify({ folder: '/tmp', send: { idea: 'call the supplier' }, source: 'test' })],
+  ])
+  mock.env(on, { IDEA_SHELF_INBOX: '/inbox' })
+  inboxFs(on, files)
+  const sent: string[] = []
+  on('prompt.submit', async (_$, e) => {
+    sent.push(e.text)
+    return { text: e.text }
+  })
+  const w = await start($, on)
+  await settle()
+  expect(sent).toEqual([`Ideas I parked on my idea shelf while we worked:\n1. call the supplier [ext]\n\n${OUTSIDE}`])
+  expect(texts(w)).toEqual([])
+  files.set('3-c.json', JSON.stringify({ folder: '/tmp', send: { id: 424242, idea: 'deleted meanwhile' }, source: 'test' }))
+  await w.clock.advance(10_000)
+  await settle()
+  expect(sent.length).toBe(1)
+  expect(files.size).toBe(0)
+})
+
+test('a send request whose text is not on the shelf sends the text alone', async ($, on) => {
+  const files = new Map<string, string>([['1-a.json', JSON.stringify({ folder: '/tmp', send: { idea: 'check the logs', note: 'today' } })]])
+  mock.env(on, { IDEA_SHELF_INBOX: '/inbox' })
+  inboxFs(on, files)
+  const sent: string[] = []
+  on('prompt.submit', async (_$, e) => {
+    sent.push(e.text)
+    return { text: e.text }
+  })
+  await start($, on)
+  await settle()
+  expect(sent).toEqual([`Ideas I parked on my idea shelf while we worked:\n1. check the logs\n\n${OUTSIDE}\nMy note: today`])
+})
+
+test('a send request stays claimed (not lost, not taken back by this session) until its message enters', async ($, on) => {
+  const files = new Map<string, string>([['1-a.json', JSON.stringify({ folder: '/tmp', send: { idea: 'check the logs' } })]])
+  mock.env(on, { IDEA_SHELF_INBOX: '/inbox' })
+  inboxFs(on, files)
+  let deliver: () => void = () => undefined
+  const sent: string[] = []
+  on('prompt.submit', async (_$, e) => {
+    sent.push(e.text)
+    await new Promise<void>(resolve => {
+      deliver = resolve
+    })
+    return { text: e.text }
+  })
+  const w = await start($, on)
+  await settle()
+  expect(sent.length).toBe(1)
+  const claimed = [...files.keys()]
+  expect(claimed.length).toBe(1)
+  expect(claimed[0]).toMatch(/^1-a\.json\.taken-/)
+  // Long past the 10 minutes: this session does not take its own claim back.
+  await w.clock.advance(11 * 60_000)
+  await settle()
+  expect([...files.keys()]).toEqual(claimed)
+  expect(sent.length).toBe(1)
+  deliver()
+  await settle()
+  expect(files.size).toBe(0)
 })

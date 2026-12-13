@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""See and send the ideas on a folder's idea shelf, from outside Claude Code.
+
+Usage:
+  idea-shelf-ideas list <folder> [--json]
+  idea-shelf-ideas send <folder> <n> [--expect-id ID] [--note TEXT]
+
+list   Shows the folder's ideas, numbered 1, 2, 3... in shelf order (the order
+       the pane shows), then the ideas still waiting in the inbox for a session
+       of that folder to take them in, then the sends still waiting. Read only:
+       it reads the mod's saved store file and the inbox, never writes them.
+send   Asks the session of that folder to send idea <n> (a number from list) to
+       Claude, with an optional note, the same way as its Send button. It drops
+       one request file in the inbox; a session open in the folder sends it
+       within about 10 s, and if none is open, the next one that opens does.
+       --expect-id: refuse when idea <n> is not the idea with that id anymore
+       (the list changed since you looked).
+
+The store file is the newest idea-shelf_*.json in $IDEA_SHELF_STORE_DIR, or in
+$CLAUDE_CONFIG_DIR/plugins/store, or in ~/.claude/plugins/store. The inbox is
+$IDEA_SHELF_INBOX, or ~/.local/share/idea-shelf/inbox.
+No dependencies beyond Python 3.
+"""
+from __future__ import annotations
+
+import glob
+import json
+import os
+import secrets
+import sys
+import time
+
+MAX_TEXT = 1000
+MAX_NOTE = 2000
+MAX_KEY = 256
+MAX_SAFE_INTEGER = 2**53 - 1
+EXT = " [ext]"
+
+
+def inbox_dir() -> str:
+    own = os.environ.get("IDEA_SHELF_INBOX", "").strip()
+    if own:
+        return os.path.expanduser(own)
+    return os.path.join(os.path.expanduser("~"), ".local", "share", "idea-shelf", "inbox")
+
+
+def store_dir() -> str:
+    own = os.environ.get("IDEA_SHELF_STORE_DIR", "").strip()
+    if own:
+        return os.path.expanduser(own)
+    config = os.environ.get("CLAUDE_CONFIG_DIR", "").strip() or os.path.join(os.path.expanduser("~"), ".claude")
+    return os.path.join(os.path.expanduser(config), "plugins", "store")
+
+
+def store_file(folder_dir: str | None = None) -> str | None:
+    """The newest idea-shelf store file (each install of the plugin has its own)."""
+    files = [f for f in glob.glob(os.path.join(folder_dir or store_dir(), "idea-shelf_*.json")) if ".tmp." not in f]
+    return max(files, key=os.path.getmtime) if files else None
+
+
+def clean(raw: str) -> str:
+    return " ".join(str(raw).split())[:MAX_TEXT]
+
+
+def hashed(text: str) -> str:
+    """Same as hashed() in hooks/register.tsx: a short name for a folder path too long for a store key."""
+    a, b = 0x811C9DC5, 0x01000193
+    data = text.encode("utf-16-le")
+    for i in range(0, len(data), 2):
+        c = data[i] | (data[i + 1] << 8)
+        a = ((a ^ c) * 0x01000193) & 0xFFFFFFFF
+        b = ((b ^ c) * 0x5BD1E995) & 0xFFFFFFFF
+    return f"#{a:x}{b:x}"
+
+
+def folder_part(folder: str) -> str:
+    # Measured in UTF-16 units, as JavaScript's length counts them.
+    units = len(f"shelf:{MAX_SAFE_INTEGER}:{folder}".encode("utf-16-le")) // 2
+    return folder if units <= MAX_KEY else hashed(folder)
+
+
+def shelf(folder: str, store: dict) -> list[dict]:
+    """The folder's saved ideas, in shelf order: {"id", "text"}."""
+    part = folder_part(folder)
+    keyed: dict[int, str] = {}
+    for key, value in store.items():
+        if not key.startswith("shelf:"):
+            continue
+        rest = key[len("shelf:"):]
+        colon = rest.find(":")
+        if colon < 1 or rest[colon + 1:] != part or not rest[:colon].isdigit():
+            continue
+        text = clean(value.get("text", "")) if isinstance(value, dict) else ""
+        if text:
+            keyed[int(rest[:colon])] = text
+    items = [{"id": i, "text": t} for i, t in keyed.items()]
+    old = store.get(f"ideas:{folder}")  # the single key of 0.3.6 and older
+    if isinstance(old, dict) and isinstance(old.get("items"), list):
+        for one in old["items"]:
+            if isinstance(one, dict) and isinstance(one.get("id"), int) and one["id"] not in keyed:
+                text = clean(one.get("text", ""))
+                if text:
+                    items.append({"id": one["id"], "text": text})
+    items.sort(key=lambda i: i["id"])
+    return items[-200:]
+
+
+def same_folder(a: object, b: str) -> bool:
+    if not isinstance(a, str) or not a:
+        return False
+    if a == b:
+        return True
+    try:
+        return os.path.realpath(a) == os.path.realpath(b)
+    except OSError:
+        return False
+
+
+def inbox_waiting(folder: str, inbox: str | None = None) -> tuple[list[dict], list[dict]]:
+    """Ideas and sends left in the inbox for this folder that no session took in yet."""
+    ideas, sends = [], []
+    inbox = inbox or inbox_dir()
+    try:
+        names = sorted(os.listdir(inbox))
+    except OSError:
+        return ideas, sends
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(inbox, name), encoding="utf-8") as f:
+                one = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(one, dict) or not same_folder(one.get("folder"), folder):
+            continue
+        if isinstance(one.get("text"), str) and clean(one["text"]):
+            text = clean(one["text"])
+            ideas.append({"text": text if text.endswith("[ext]") else text[: MAX_TEXT - len(EXT)].rstrip() + EXT,
+                          "source": one.get("source", "")})
+        elif isinstance(one.get("send"), dict):
+            s = one["send"]
+            sends.append({"id": s.get("id"), "idea": clean(s.get("idea", "")), "note": s.get("note", ""),
+                          "source": one.get("source", "")})
+    return ideas, sends
+
+
+def listing(folder: str, store_path: str | None = None, inbox: str | None = None) -> dict:
+    """Everything about a folder's ideas, numbered: what list prints with --json."""
+    folder = os.path.abspath(os.path.expanduser(folder))
+    store_path = store_path or store_file()
+    store: dict = {}
+    if store_path:
+        try:
+            with open(store_path, encoding="utf-8") as f:
+                store = json.load(f)
+        except (OSError, ValueError):
+            store = {}
+    saved = shelf(folder, store if isinstance(store, dict) else {})
+    waiting, sends = inbox_waiting(folder, inbox)
+    ideas = [{"n": n, "id": i["id"], "text": i["text"], "ext": i["text"].endswith("[ext]"), "waiting_in_inbox": False}
+             for n, i in enumerate(saved, 1)]
+    for one in waiting:
+        ideas.append({"n": len(ideas) + 1, "id": None, "text": one["text"], "ext": True, "waiting_in_inbox": True})
+    return {"folder": folder, "ideas": ideas, "sends_waiting": sends}
+
+
+def write_inbox(data: dict, inbox: str | None = None) -> str:
+    """One file in the inbox: written under a temporary name, then renamed (never over another file)."""
+    inbox = inbox or inbox_dir()
+    os.makedirs(inbox, mode=0o700, exist_ok=True)
+    name = f"{int(time.time() * 1000)}-{secrets.token_hex(4)}"
+    tmp = os.path.join(inbox, f".{name}.tmp")
+    final = os.path.join(inbox, f"{name}.json")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(json.dumps(data, ensure_ascii=False))
+        f.flush()
+        os.fsync(f.fileno())
+    if os.path.exists(final):
+        os.unlink(tmp)
+        raise ValueError("name taken, try again")
+    os.rename(tmp, final)
+    return final
+
+
+def send(folder: str, n: int, note: str = "", expect_id: int | None = None, source: str = "idea-shelf-ideas",
+         store_path: str | None = None, inbox: str | None = None) -> dict:
+    """Queues idea n of the folder for its session to send. Returns the idea and the request file."""
+    info = listing(folder, store_path, inbox)
+    picked = next((i for i in info["ideas"] if i["n"] == n), None)
+    if picked is None:
+        raise ValueError(f"no idea number {n} (the shelf has {len(info['ideas'])})")
+    if expect_id is not None and picked["id"] != expect_id:
+        raise ValueError("the list changed since you looked: list the ideas again")
+    note = " ".join(str(note or "").split())
+    if len(note) > MAX_NOTE:
+        raise ValueError(f"note longer than {MAX_NOTE} characters")
+    request = {"idea": picked["text"], "note": note}
+    if picked["id"] is not None:
+        request["id"] = picked["id"]
+    path = write_inbox({"folder": info["folder"], "send": request, "source": source}, inbox)
+    return {"folder": info["folder"], "idea": picked, "note": note, "file": path}
+
+
+def main(argv: list[str]) -> int:
+    args = argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip(), file=sys.stderr)
+        return 0 if args else 2
+    as_json = "--json" in args
+    args = [a for a in args if a != "--json"]
+    note, expect = "", None
+    for flag in ("--note", "--expect-id"):
+        if flag in args:
+            i = args.index(flag)
+            if i + 1 >= len(args):
+                print(f"idea-shelf-ideas: {flag} needs a value", file=sys.stderr)
+                return 2
+            value = args[i + 1]
+            del args[i:i + 2]
+            if flag == "--note":
+                note = value
+            else:
+                expect = int(value) if value.isdigit() else -1
+    try:
+        if args[0] == "list" and len(args) == 2:
+            info = listing(args[1])
+            if as_json:
+                print(json.dumps(info, ensure_ascii=False, indent=1))
+            else:
+                for i in info["ideas"]:
+                    print(f"{i['n']}. {i['text']}" + ("  (waiting in the inbox)" if i["waiting_in_inbox"] else ""))
+                if not info["ideas"]:
+                    print("No ideas on this folder's shelf.")
+                for s in info["sends_waiting"]:
+                    print(f"Send waiting for a session: {s['idea']}")
+            return 0
+        if args[0] == "send" and len(args) == 3 and args[2].isdigit():
+            out = send(args[1], int(args[2]), note, expect, os.environ.get("IDEA_SHELF_SOURCE", "idea-shelf-ideas"))
+            print(json.dumps(out, ensure_ascii=False) if as_json else out["file"])
+            return 0
+    except (ValueError, OSError) as err:
+        print(f"idea-shelf-ideas: {err}", file=sys.stderr)
+        return 1
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
